@@ -62,3 +62,11 @@ class CapacityMetrics(unittest.TestCase):
             self.assertEqual(sum(deltas),int(app.metric[1].delta))
 
 if __name__=='__main__': unittest.main()
+
+class MapAgreement(unittest.TestCase):
+    def test_every_marker_uses_the_unrounded_summary_bucket(self):
+        from capacity_metrics import capacity_marker_color
+        for ratio,color,bucket in [(0.7499,'lightblue','< 75'),(.75,'blue','75-100'),(.96,'blue','75-100'),(1.,'blue','75-100'),(1.0001,'darkblue','> 100')]:
+            self.assertEqual(capacity_marker_color(ratio),color)
+            counts,_,_=capacity_summary([ratio],[ratio],[1],[])
+            self.assertEqual(counts[bucket],1)

@@ -3,6 +3,13 @@ import numpy as np
 
 BUCKETS = ('< 75', '75-100', '> 100')
 
+def capacity_bucket(ratio):
+    """0 <75%, 1 from 75–100% inclusive, 2 >100%; supports scalars and arrays."""
+    return np.where(ratio < .75, 0, np.where(ratio <= 1, 1, 2))
+
+def capacity_marker_color(ratio):
+    return ('lightblue', 'blue', 'darkblue')[int(capacity_bucket(ratio))]
+
 def capacity_summary(before_enrollment, after_enrollment, capacities, closed_indices):
     before = np.asarray(before_enrollment, dtype=float)
     after = np.asarray(after_enrollment, dtype=float)
@@ -17,7 +24,7 @@ def capacity_summary(before_enrollment, after_enrollment, capacities, closed_ind
     closed[list(closed_indices)] = True
     def classify(enrollment):
         ratio = enrollment / capacity
-        return np.where(ratio < .75, 0, np.where(ratio <= 1, 1, 2))
+        return capacity_bucket(ratio)
     initial = classify(before)
     final = classify(after)
     final[closed] = -1

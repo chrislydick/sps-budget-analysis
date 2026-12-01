@@ -5,7 +5,8 @@ import folium
 from streamlit_folium import st_folium
 from streamlit.components.v1 import html
 import numpy as np
-from capacity_metrics import capacity_summary
+from capacity_metrics import capacity_summary, capacity_marker_color
+from scenario_compare import HISTORICAL_PRESETS, resolve_scenario, compare_receivers, render_table
 import shutil
 from bs4 import BeautifulSoup
 import pathlib
@@ -15,14 +16,6 @@ from allocation_checks import AllocationDataError, validate_destinations, valida
 
 st.set_page_config(layout="wide")
 
-def determine_color(capacity_percent):
-    if float(capacity_percent) < 0.75:
-        return low_range_color
-    elif float(capacity_percent) < 0.95 and float(capacity_percent) >= 0.75:
-        return mid_range_color
-    else:
-        return high_range_color
-    
 def sync_dataframes(df1, df2, column_name):
     # Ensure the column exists in both dataframes
     if column_name not in df1.columns or column_name not in df2.columns:
@@ -103,7 +96,7 @@ data['Use'] = data['Use'].replace({'0':'K-12', 0:'K-12'})
 data['Enrollment from Redistribution'] = 0
 data['Redistribution Capacity'] = data['Capacity Percent']
 data['Total Enrollment'] = data['Total AAFTE* Enrollment (ENROLLMENT)']
-data.drop(columns='Year', inplace=True)
+data = data.drop(columns='Year')
 
                                     
 
@@ -307,16 +300,14 @@ def set_example_4():
 def set_proposed_option_a():
     reset_all_states()
     st.session_state.enrollment_range = (0, 0)
-    st.session_state.manual_school = ['Licton Springs/Webster', 'Monroe/Salmon Bay','North Beach Elementary', 'Broadview-Thomson','Green Lake Elementary','Decatur Elementary','Sacajawea Elementary','Cedar Park Elementary','Laurelhurst Elementary','Catharine Blaine K-8','John Hay Elementary',
-                        'McGilvra Elementary', 'Stevens Elementary', 'TOPS/Seward', 'Orca/Whitworth', 'Graham Hill Elementary', 'Dunlap Elementary', 'Rainier View Elementary', 'Lafayette Elementary', 'Louisa Boren (STEM)', 'Sanislo Elementary']
+    st.session_state.manual_school = list(HISTORICAL_PRESETS['Historical option A'])
     st.session_state.selected_options = ['Enrollment Total']
     
 
 def set_proposed_option_b():
     reset_all_states()
     st.session_state.enrollment_range = (0, 0)
-    st.session_state.manual_school = ['Licton Springs/Webster','North Beach Elementary','Broadview-Thomson', 'Green Lake Elementary','Decatur Elementary','Cedar Park Elementary','Laurelhurst Elementary', 'Catharine Blaine K-8','John Hay Elementary', 'McGilvra Elementary','Stevens Elementary',
-                        'Thurgood Marshall Elementary', 'Orca/Whitworth', 'Graham Hill Elementary', 'Rainier View Elementary', 'Louisa Boren (STEM)', 'Sanislo Elementary']
+    st.session_state.manual_school = list(HISTORICAL_PRESETS['Historical option B'])
     st.session_state.selected_options = ['Enrollment Total']
 
 
@@ -426,6 +417,37 @@ for column, bucket, label, color in [
     column.metric(label, str(capacity_counts[bucket]), delta=str(delta),
                   delta_color='off' if delta == 0 else color)
 
+# Each comparison run is independent of the sidebar and of the other choice.
+with st.expander('Compare two closure scenarios', expanded=False):
+    st.write('Where would students go, and which receiving schools would run out of room? Both columns use the same 2023 enrollment, attendance-area weights and capacity data.')
+    options = [*HISTORICAL_PRESETS, 'No closures', 'Current sidebar selection']
+    side_a, side_b = st.columns(2)
+    title_a = side_a.selectbox('Scenario A', options, index=0, key='compare_a')
+    title_b = side_b.selectbox('Scenario B', options, index=1, key='compare_b')
+    names = data['School'].tolist()
+    capacities = data['Capacity'].tolist()
+    def get_comparison(title):
+        selected = HISTORICAL_PRESETS.get(title, [] if title=='No closures' else [names[i] for i in closed_schools])
+        return resolve_scenario(title, selected, names, counts, matrix.to_numpy(), reallocate_student_counts)
+    try:
+        case_a, case_b = get_comparison(title_a), get_comparison(title_b)
+        rows = compare_receivers(names, counts, capacities, case_a, case_b)
+        for column, case in [(side_a, case_a), (side_b, case_b)]:
+            column.caption(f"{len(case['closed'])} {'closure' if len(case['closed'])==1 else 'closures'} · {sum(case['increases']):,} students redistributed · {sum(x > c for x,c in zip(case['counts'], capacities))} open schools over capacity")
+        if case_a['closed'] == case_b['closed']:
+            st.caption('These selections close the same schools.')
+        show = st.radio('Receiving schools to show', ['All receiving schools','Over capacity in either scenario'], horizontal=True, key='compare_focus')
+        displayed_rows = rows if show=='All receiving schools' else [r for r in rows if any(not c['closed'] and c['room'] < 0 for c in [r['a'],r['b']])]
+        st.caption(f"{len(displayed_rows)} of {len(rows)} receiving schools shown. Tightest capacity first; counts are whole-student estimates.")
+        if displayed_rows:
+            st.html(render_table(displayed_rows, title_a, title_b))
+        else:
+            st.info('No receiving schools match these selections.')
+    except AllocationDataError as error:
+        st.warning('Comparison unavailable: '+str(error))
+    st.caption('Weights come from attendance-area patterns, not individual student addresses or a placement plan. Closed destinations are removed and remaining weights rescaled. Capacity is a comparison threshold, not a limit on transfers: exactly 100% is full; above 100% is over. K–8 and K–12 enrollment and capacity were normalized to elementary equivalents. This comparison does not calculate savings.')
+    st.markdown('[2023 source files](https://github.com/chrislydick/sps-budget-analysis/tree/main/data) · [Weights and normalization explained](https://github.com/chrislydick/sps-budget-analysis#faq)')
+
 #identify all column names beginning with 'Cluster_'
 cluster_columns = [col for col in data.columns if 'Cluster_' in col]
 data_editor_data = filtered_data.drop(columns=cluster_columns)
@@ -433,8 +455,8 @@ data_moved = move_column(data_editor_data, 'Use', 1)
 data_moved = move_column(data_moved, 'Total AAFTE* Enrollment (ENROLLMENT)', 2)
 data_moved = move_column(data_moved, 'Capacity', 3)
 data_moved = move_column(data_moved, 'Capacity Percent', 4)
-data_moved['Capacity Percent'] = data_moved['Capacity Percent'].map(lambda x: f"{x*100:.4}").astype(float)
-data_moved.rename(columns={'Total AAFTE* Enrollment (ENROLLMENT)':'Enrollment'}, inplace=True)
+data_moved['Capacity Percent'] = (100 * data_moved['Total AAFTE* Enrollment (ENROLLMENT)'] / data_moved['Capacity']).round(1)
+data_moved = data_moved.rename(columns={'Total AAFTE* Enrollment (ENROLLMENT)':'Enrollment'})
 
 data_editor_data_1 = data.drop(columns=cluster_columns)
 data_moved_1 = move_column(data_editor_data_1, 'Use', 1)
@@ -446,11 +468,10 @@ data_moved_1 = move_column(data_moved_1, 'Capacity', 5)
 data_moved_1 = move_column(data_moved_1, 'Ending Excess Capacity', 6)
 data_moved_1 = move_column(data_moved_1, 'Capacity Percent', 7)
 data_moved_1 = move_column(data_moved_1, 'Redistribution Capacity', 8)
-data_moved_1['Redistribution Capacity'] = data_moved_1['Redistribution Capacity'].map(lambda x: f"{x*100:.4}").astype(float)
-data_moved_1['Capacity Percent'] = data_moved_1['Capacity Percent'].map(lambda x: f"{x*100:.4}").astype(float)
-data_moved_1.rename(columns={'Capacity':'Building Capacity','Excess Capacity':'Beginning Excess Capacity','Total AAFTE* Enrollment (ENROLLMENT)':'Beginning Enrollment','Capacity Percent':'Beginning Capacity %', 'Redistribution Capacity':'Ending Capacity %', 'Enrollment from Redistribution':'Additional Students'}, inplace=True)
+data_moved_1['Redistribution Capacity'] = (100 * data_moved_1['Redistribution Capacity']).round(1)
+data_moved_1['Capacity Percent'] = (100 * data_moved_1['Total AAFTE* Enrollment (ENROLLMENT)'] / data_moved_1['Capacity']).round(1)
+data_moved_1 = data_moved_1.rename(columns={'Capacity':'Building Capacity','Excess Capacity':'Beginning Excess Capacity','Total AAFTE* Enrollment (ENROLLMENT)':'Beginning Enrollment','Capacity Percent':'Beginning Capacity %', 'Redistribution Capacity':'Ending Capacity %', 'Enrollment from Redistribution':'Additional Students'})
 data_moved_1 = data_moved_1[data_moved_1['Additional Students'] > 0]
-data_moved_1['Ending Capacity %'] = data_moved_1['Ending Capacity %'].astype(int)
 
 
 # Map of school locations with different colors for filtered and non-filtered schools
@@ -466,46 +487,39 @@ m = folium.Map(location=[data['latitude'].mean(), data['longitude'].mean()], zoo
 n = folium.Map(location=[data['latitude'].mean(), data['longitude'].mean()], zoom_start=11, tiles='CartoDB dark_matter')
 
 
-#low_range_color = st.selectbox('Capacity Low Range Color (< 75%)', color_options, index=color_options.index('lightgreen'))
-low_range_color = 'lightblue'
-#mid_range_color = st.selectbox('Capacity Mid Range Color (75% - 95%)', color_options, index=color_options.index('green'))
-mid_range_color = 'blue'
-#high_range_color = st.selectbox('Capacity High Range Color (> 95%)', color_options, index=color_options.index('darkgreen'))
-high_range_color = 'darkblue'
-#closed_school_color = st.selectbox('Closed School Color', color_options, index=color_options.index('black'))
 closed_school_color = 'red'
-
-
 
 # Add all schools to the map with different colors
 try:
     for _, row in data.iterrows():
-        color = determine_color(row['Capacity Percent'])
+        before_ratio = row['Total AAFTE* Enrollment (ENROLLMENT)'] / row['Capacity']
+        color = capacity_marker_color(before_ratio)
         folium.Marker(
             location=[row['latitude'], row['longitude']],
-            popup=f"{row['School']} ({row['Capacity Percent']*100:.0f}%)",
+            popup=f"{row['School']} ({before_ratio*100:.1f}%)",
             icon=folium.Icon(icon='None',color=color)
         ).add_to(n)
     for _, row in data.iterrows():
-        color = closed_school_color if row['School'] in filtered_data['School'].values else determine_color(row['Redistribution Capacity'])
+        before_ratio = row['Total AAFTE* Enrollment (ENROLLMENT)'] / row['Capacity']
+        color = closed_school_color if row['School'] in filtered_data['School'].values else capacity_marker_color(row['Redistribution Capacity'])
         icon = folium.Icon(icon='None', color=color) if row['Enrollment from Redistribution'] == 0 else folium.Icon(color=color)
         folium.Marker(
             location=[row['latitude'], row['longitude']],
-            popup=f"{row['School']} ({row['Capacity Percent']*100:.0f}% -> {row['Redistribution Capacity']*100:.0f}%)",
+            popup=f"{row['School']} ({before_ratio*100:.1f}% -> {row['Redistribution Capacity']*100:.1f}%)",
             #icon=folium.Icon(icon='none', color='blue', icon_color='white'),
             icon=icon
         ).add_to(m)
-except:
-    st.write("")
+except (KeyError, ValueError, TypeError) as error:
+    st.warning(f"Some school markers could not be drawn: {error}")
 
 # Before School Closures
 with col1a:
     try: 
         st.subheader('Capacity Before School Closure(s)')
-        st.write('* Ligher Schools are of less capacity. \n * Darker Schools have higher capacity.')
+        st.caption('Enrollment as a share of capacity: light blue below 75%, blue 75% through 100%, dark blue above 100%.')
         st_folium(n, width=700, height=500) 
-    except:
-        st.write("")
+    except Exception:
+        st.warning("The map could not be displayed. The enrollment tables are still available below.")
 
 
 
@@ -513,10 +527,10 @@ with col1a:
 with col2a: 
     try: 
         st.subheader('Capacity After School Closure(s)')
-        st.write('* Red Schools are simulated to close. \n * Schools marked: (i) have changed their capacity due to redistribution.')
+        st.caption('Same blue scale as before closure. Red = selected to close. An info icon marks schools whose enrollment changed.')
         st_folium(m, width=700, height=500) 
-    except:
-        st.write("")
+    except Exception:
+        st.warning("The map could not be displayed. The enrollment tables are still available below.")
 # Plotting
         
 
